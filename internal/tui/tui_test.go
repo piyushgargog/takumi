@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
 
 	"takumi/internal/core"
 	"takumi/internal/policy"
@@ -343,7 +344,7 @@ func TestModeCommands(t *testing.T) {
 	m2.handleCommand("/keybindings")
 	found = false
 	for _, l := range m2.lines {
-		if strings.Contains(l, "ctrl+c") {
+		if strings.Contains(l, "Ctrl+C") {
 			found = true
 		}
 	}
@@ -418,30 +419,30 @@ func (f fakeProvider) Stream(ctx context.Context, req providers.ChatRequest) (<-
 
 func TestHandleAgentEvent(t *testing.T) {
 	m := testModel(t)
-	n0 := len(m.lines)
-
 	m.handleAgentEvent(core.Event{Type: core.EventTextDelta, Text: "hello"})
-	if !strings.HasSuffix(m.lines[len(m.lines)-1], "hello") {
-		t.Errorf("text delta not appended: %q", m.lines[len(m.lines)-1])
+	if !strings.HasSuffix(lastLine(m.lines), "hello") {
+		t.Errorf("text delta not appended: %q", lastLine(m.lines))
 	}
 
 	m.handleAgentEvent(core.Event{Type: core.EventToolStart, ToolName: "read", ToolArgs: `{"path":"x"}`})
-	if len(m.lines) != n0+2 { // ⏺ line + ⎿ Waiting... line
-		t.Errorf("tool start should add two lines, got %d", len(m.lines)-n0)
-	}
-	if !strings.Contains(m.lines[len(m.lines)-2], "⏺") {
-		t.Errorf("tool line = %q", m.lines[len(m.lines)-2])
-	}
-
-	m.handleAgentEvent(core.Event{Type: core.EventToolResult, ToolName: "read", Output: "file contents here"})
-	if !strings.Contains(m.lines[len(m.lines)-1], "file contents") {
-		t.Errorf("tool result line = %q", m.lines[len(m.lines)-1])
+	m.handleAgentEvent(core.Event{Type: core.EventToolStart, ToolName: "glob", ToolArgs: `{"pattern":"*"}`})
+	m.handleAgentEvent(core.Event{Type: core.EventToolResult, ToolName: "glob", Output: "matched files"})
+	m.handleAgentEvent(core.Event{Type: core.EventToolResult, ToolName: "read", Output: "file contents"})
+	m.handleAgentEvent(core.Event{Type: core.EventTextDelta, Text: "all done"})
+	want := []string{"hello", "→ read", "→ glob", "✓ glob", "✓ read", "Takumi", "all done"}
+	out := strings.Join(m.lines, "\n")
+	for _, item := range want {
+		before, after, found := strings.Cut(out, item)
+		if !found {
+			t.Fatalf("missing %q after %q in %q", item, before, m.lines)
+		}
+		out = after
 	}
 
 	m.running = true
 	m.handleAgentEvent(core.Event{Type: core.EventDone, Usage: &providers.Usage{InputTokens: 1, OutputTokens: 2}})
-	if m.running {
-		t.Error("EventDone should stop running state")
+	if !m.running || m.totalIn != 1 || m.totalOut != 2 {
+		t.Fatal("run should remain active until completion and record usage")
 	}
 }
 
@@ -462,17 +463,26 @@ func TestAgentFinishedSyncsHistory(t *testing.T) {
 func TestInterruptKey(t *testing.T) {
 	m := testModel(t)
 	m.running = true
-	m.cancel = func() {}
+	canceled := false
+	m.cancel = func() { canceled = true }
+	m.input.SetValue("draft follow-up")
 	updated, _ := m.Update(tea.KeyMsg{Type: tea.KeyCtrlC})
-	m2 := updated.(Model)
-	if m2.running {
-		t.Error("Ctrl+C should interrupt a running agent")
+	m = updated.(Model)
+	if !canceled || !m.stopping || !m.running {
+		t.Fatal("Ctrl+C should request cancellation and wait for the agent")
 	}
-	// Ctrl+C when idle quits
-	updated, cmd := m2.Update(tea.KeyMsg{Type: tea.KeyCtrlC})
-	_ = updated
-	if cmd == nil {
-		t.Error("expected quit command when idle")
+	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	m = updated.(Model)
+	if m.input.Value() != "draft follow-up" {
+		t.Fatal("Enter while stopping should keep the draft")
+	}
+	updated, _ = m.Update(agentFinishedMsg{err: context.Canceled})
+	m = updated.(Model)
+	if m.running || m.stopping {
+		t.Fatal("the composer should be ready after cancellation completes")
+	}
+	if _, cmd := m.Update(tea.KeyMsg{Type: tea.KeyCtrlC}); cmd == nil {
+		t.Fatal("Ctrl+C should quit when idle")
 	}
 }
 
@@ -716,5 +726,53 @@ func TestRunErrorRenderedOnce(t *testing.T) {
 	}
 	if n != 2 {
 		t.Errorf("after a new run, error count = %d, want 2 (one per run)", n)
+	}
+}
+
+func TestApprovalFitsSmallTerminalAndPreservesDraft(t *testing.T) {
+	m := testModel(t)
+	m.running = true
+	m.input.SetValue("next task")
+	model, _ := m.Update(tea.WindowSizeMsg{Width: 25, Height: 8})
+	m = model.(Model)
+
+	req := &approvalReq{
+		ctx:      context.Background(),
+		toolName: "write",
+		args:     `{"path":"notes.txt","content":"` + strings.Repeat("界", 80) + `"}`,
+		resp:     make(chan approvalResp, 1),
+	}
+	model, _ = m.Update(approvalMsg{req: req})
+	m = model.(Model)
+	view := m.View()
+	if got := len(strings.Split(view, "\n")); got != m.height {
+		t.Fatalf("approval view has %d rows, want %d\n%s", got, m.height, view)
+	}
+	for _, row := range strings.Split(view, "\n") {
+		if width := lipgloss.Width(row); width > m.width {
+			t.Errorf("row has width %d, want at most %d", width, m.width)
+		}
+	}
+	if !strings.Contains(view, "Y Allow") || !strings.Contains(view, "PgUp Review") {
+		t.Fatalf("approval controls were clipped:\n%s", view)
+	}
+
+	model, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("y"), Paste: true})
+	m = model.(Model)
+	if m.pendingAppr == nil || len(req.resp) != 0 {
+		t.Fatal("paste should not approve the tool")
+	}
+	model, _ = m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	m = model.(Model)
+	if m.pendingAppr != nil || m.input.Value() != "next task" {
+		t.Fatal("denying should close approval and restore the draft")
+	}
+	select {
+	case result := <-req.resp:
+		if result.allow {
+			t.Fatal("Escape should deny the tool")
+		}
+	default:
+		t.Fatal("approval did not receive a verdict")
 	}
 }

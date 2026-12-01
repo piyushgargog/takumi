@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"math/rand"
 	"net"
 	"net/url"
 	"os"
@@ -21,6 +20,7 @@ import (
 	"github.com/charmbracelet/bubbles/viewport"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
+	"github.com/charmbracelet/x/ansi"
 	"gopkg.in/yaml.v3"
 
 	"takumi/internal/compact"
@@ -32,22 +32,19 @@ import (
 	"takumi/internal/skills"
 )
 
-// Styles — Hermes warmth + Claude Code structure.
+// Terminal colors for the transcript and controls.
 // These are package vars so /theme can swap them at runtime.
 var (
-	// Brand: warm gold (Hermes) — the #1 beauty differentiator
-	brandStyle  = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#FFBF00"))
-	goldStyle   = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#FFD700"))
-	bronzeStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("#CD7F32"))
+	brandStyle = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.AdaptiveColor{Light: "#865120", Dark: "#F2B978"})
 	// Semantic
 	permStyle  = lipgloss.NewStyle().Foreground(lipgloss.Color("#B1B9F9")) // periwinkle
-	dimStyle   = lipgloss.NewStyle().Foreground(lipgloss.Color("#505050"))
+	dimStyle   = lipgloss.NewStyle().Foreground(lipgloss.Color("#93969F"))
 	inactStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("#999999"))
 	okStyle    = lipgloss.NewStyle().Foreground(lipgloss.Color("#4EBA65"))
 	errStyle   = lipgloss.NewStyle().Foreground(lipgloss.Color("#FF6B80"))
 	warnStyle  = lipgloss.NewStyle().Foreground(lipgloss.Color("#FFC107"))
 	// Tool rendering
-	toolStyle = lipgloss.NewStyle().Bold(true) // ⏺ ToolName — bold, default fg
+	toolStyle = lipgloss.NewStyle().Bold(true)
 	diffAdd   = lipgloss.NewStyle().Foreground(lipgloss.Color("#38A660"))
 	diffDel   = lipgloss.NewStyle().Foreground(lipgloss.Color("#B3596B"))
 	bashStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("#FF0087")) // hot pink bash border
@@ -72,10 +69,10 @@ type theme struct {
 }
 
 var themes = []theme{
-	{name: "dark", perm: "#B1B9F9", subtle: "#505050", inactive: "#999999",
+	{name: "dark", perm: "#B1B9F9", subtle: "#93969F", inactive: "#999999",
 		success: "#4EBA65", error: "#FF6B80", warning: "#FFC107",
 		diffAdd: "#38A660", diffDel: "#B3596B", userAccent: "#B1B9F9"},
-	{name: "light", perm: "#5769F7", subtle: "#AFAFAF", inactive: "#777777",
+	{name: "light", perm: "#5769F7", subtle: "#646775", inactive: "#777777",
 		success: "#2C7A39", error: "#AB2B3F", warning: "#966C1E",
 		diffAdd: "#1E7A34", diffDel: "#C92A42", userAccent: "#5769F7"},
 }
@@ -102,27 +99,15 @@ func setTheme(name string) string {
 	return t.name
 }
 
-// version is the takumi release string shown in /status and /version.
-const version = "v0.2.0"
-
-// spinnerVerbs — whimsical gerunds (Claude Code pattern; subset of the ~150-word list).
-var spinnerVerbs = []string{
-	"Leavening", "Boondoggling", "Julienning", "Meandering", "Cogitating",
-	"Churning", "Beboppin'", "Saut\u00e9ing", "Flibbertigibbeting", "Prestidigitating",
-	"Razzle-dazzling", "Accomplishing", "Deliberating", "Ruminating", "Noodling",
-}
-
-// kaomojiFaces — Hermes pattern: rotating faces for the spinner.
-var kaomojiFaces = []string{
-	"(◔_◔)", "(¬‿¬)", "( •_•)>⌐■-■", "(⌐■_■)", "(´･_･`)", "◉_◉",
-	"(°ロ°)", "( ˘⌣˘)♡", "ヽ(>∀<☆)☆", "٩(๑❛ᴗ❛๑)۶", "(⊙_⊙)", "(｡•́︿•̀｡)",
-}
+// Version is the release shown in the terminal and CLI.
+const Version = "v0.2.1"
 
 // agentEventMsg carries a core.Event from the agent goroutine.
 type agentEventMsg struct{ event core.Event }
 
 // approvalReq is sent by the agent's approver to the UI; resp carries the verdict.
 type approvalReq struct {
+	ctx      context.Context
 	toolName string
 	args     string
 	resp     chan approvalResp
@@ -155,33 +140,31 @@ type Model struct {
 	agent    *core.Agent
 	viewport viewport.Model
 	input    textarea.Model
-	events   chan core.Event
+	stream   chan tea.Msg
 	history  []providers.Message
 
 	lines    []string // rendered chat lines
 	running  bool
 	cancel   context.CancelFunc
-	finished chan agentFinishedMsg
+	stopping bool
 	// runErrShown dedupes run-failure rendering: the same error arrives both
 	// as a core.EventError event and as the agent.Run return value carried by
 	// agentFinishedMsg. Reset at the start of each run.
 	runErrShown bool
 	// approval flow
-	pol          *policy.Policy
-	approvalCh   chan *approvalReq
-	pendingAppr  *approvalReq
-	ready        bool
-	width        int
-	height       int
-	status       string
-	providerName string
-	newProvider  func(model string) providers.Provider
-	modelName    string
-	totalIn      int
-	totalOut     int
-	toolWaiting  bool
-	spinnerVerb  string
-	kaomoji      string
+	pol            *policy.Policy
+	approvalCh     chan *approvalReq
+	pendingAppr    *approvalReq
+	approvalChoice string
+	ready          bool
+	width          int
+	height         int
+	providerName   string
+	newProvider    func(model string) providers.Provider
+	modelName      string
+	totalIn        int
+	totalOut       int
+	textLine       int
 	// session stats for /usage
 	turns     int
 	toolCalls int
@@ -218,21 +201,25 @@ type Model struct {
 // New creates the TUI model.
 func New(agent *core.Agent, providerName, modelName string) Model {
 	ta := textarea.New()
-	ta.Placeholder = "Type something…  (/help for commands)"
+	ta.Placeholder = "Describe a task or type /help"
+	ta.ShowLineNumbers = false
+	ta.Prompt = "› "
+	ta.MaxWidth = 0
+	ta.FocusedStyle.Prompt = brandStyle
+	ta.FocusedStyle.CursorLine = lipgloss.NewStyle()
 	ta.Focus()
 	ta.CharLimit = 8000
 	ta.SetHeight(3)
 
 	vp := viewport.New(80, 20)
+	vp.KeyMap = viewport.KeyMap{}
 
 	m := Model{
 		agent:            agent,
 		viewport:         vp,
 		input:            ta,
-		events:           make(chan core.Event, 128),
-		finished:         make(chan agentFinishedMsg, 1),
+		textLine:         -1,
 		approvalCh:       make(chan *approvalReq),
-		status:           fmt.Sprintf("takumi · %s · %s", providerName, modelName),
 		providerName:     providerName,
 		modelName:        modelName,
 		themeName:        "dark",
@@ -244,9 +231,6 @@ func New(agent *core.Agent, providerName, modelName string) Model {
 		skillUses:        map[string]int{},
 		toolUse:          map[string]int{},
 	}
-	// Welcome box (Claude Code pattern: rounded frame, two columns).
-	m.appendLine(renderWelcome(providerName, modelName))
-	m.appendLine(dimStyle.Render("Type a task, or /help for commands. Ctrl+C interrupts the agent."))
 	return m
 }
 
@@ -259,7 +243,7 @@ func Run(agent *core.Agent, pol *policy.Policy, providerName, modelName string, 
 	m.newProvider = newProvider
 	approvalCh := m.approvalCh
 	agent.SetPolicy(pol, func(ctx context.Context, tc providers.ToolCall) (bool, error) {
-		req := &approvalReq{toolName: tc.Name, args: tc.Arguments, resp: make(chan approvalResp, 1)}
+		req := &approvalReq{ctx: ctx, toolName: tc.Name, args: tc.Arguments, resp: make(chan approvalResp, 1)}
 		select {
 		case approvalCh <- req:
 		case <-ctx.Done():
@@ -275,13 +259,13 @@ func Run(agent *core.Agent, pol *policy.Policy, providerName, modelName string, 
 			return false, ctx.Err()
 		}
 	})
-	p := tea.NewProgram(m, tea.WithAltScreen())
+	p := tea.NewProgram(m, tea.WithAltScreen(), tea.WithMouseCellMotion())
 	_, err := p.Run()
 	return err
 }
 
 func (m Model) Init() tea.Cmd {
-	return textarea.Blink
+	return tea.Batch(textarea.Blink, waitApprovalCmd(m.approvalCh))
 }
 
 func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
@@ -291,124 +275,145 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.WindowSizeMsg:
 		m.width, m.height = msg.Width, msg.Height
 		m.ready = true
-		headerH, inputH := 3, 6
-		m.viewport.Width = msg.Width
-		m.viewport.Height = msg.Height - headerH - inputH
-		m.input.SetWidth(msg.Width - 4)
-		m.viewport.SetContent(strings.Join(m.lines, "\n"))
-		m.viewport.GotoBottom()
+		m.refreshViewport(false)
 
 	case tea.KeyMsg:
-		switch msg.Type {
-		case tea.KeyCtrlC:
-			if m.running {
-				m.cancelRun("interrupted")
-				return m, nil
+		switch msg.String() {
+		case "ctrl+c":
+			if !m.running {
+				return m, tea.Quit
 			}
-			return m, tea.Quit
-		case tea.KeyEnter:
-			if m.pendingAppr != nil {
-				text := strings.ToLower(strings.TrimSpace(m.input.Value()))
-				m.input.Reset()
-				m.answerApproval(text)
-				m.viewport.SetContent(strings.Join(m.lines, "\n"))
-				m.viewport.GotoBottom()
-				break
-			}
-			if m.running {
-				// Steering (Pi pattern): inject the message mid-run at the
-				// next turn boundary instead of queuing a new run.
-				text := strings.TrimSpace(m.input.Value())
-				m.input.Reset()
-				if text != "" && !strings.HasPrefix(text, "/") {
-					m.agent.Steer(text)
-					m.appendLine(userStyle.Render("you (steered): ") + text)
-					m.viewport.SetContent(strings.Join(m.lines, "\n"))
-					m.viewport.GotoBottom()
+			if !m.stopping {
+				m.cancelRun()
+				if m.pendingAppr != nil {
+					m.pendingAppr = nil
+					cmds = append(cmds, waitApprovalCmd(m.approvalCh))
 				}
-				break
+				m.refreshViewport(true)
+			}
+			return m, tea.Batch(cmds...)
+
+		case "pgup", "pgdown", "ctrl+end":
+			switch msg.String() {
+			case "pgup":
+				m.viewport.PageUp()
+			case "pgdown":
+				m.viewport.PageDown()
+			case "ctrl+end":
+				m.viewport.GotoBottom()
+			}
+			return m, nil
+		}
+
+		if m.pendingAppr != nil {
+			switch msg.String() {
+			case "y", "1":
+				m.approvalChoice = "y"
+			case "a", "2":
+				m.approvalChoice = "a"
+			case "d":
+				m.approvalChoice = "d"
+			case "n", "3", "esc":
+				m.answerApproval("n")
+			case "enter":
+				if m.approvalChoice != "" {
+					m.answerApproval(m.approvalChoice)
+				}
+			}
+			if m.pendingAppr == nil {
+				m.refreshViewport(true)
+				return m, waitApprovalCmd(m.approvalCh)
+			}
+			return m, nil
+		}
+
+		switch msg.String() {
+		case "alt+enter":
+			m.input.InsertString("\n")
+			return m, nil
+		case "enter":
+			// Leave a draft intact until the active run has completed.
+			if m.running {
+				return m, nil
 			}
 			text := strings.TrimSpace(m.input.Value())
 			m.input.Reset()
 			if text == "" {
-				break
+				return m, nil
 			}
 			if strings.HasPrefix(text, "/") {
 				quit, cmd := m.handleCommand(text)
 				if quit {
 					return m, tea.Quit
 				}
-				m.viewport.SetContent(strings.Join(m.lines, "\n"))
-				m.viewport.GotoBottom()
-				if cmd != nil {
-					cmds = append(cmds, cmd)
-				}
-				break
+				m.refreshViewport(true)
+				return m, cmd
 			}
 			m.appendLine("")
-			m.appendLine(userStyle.Render("you: ") + text)
+			m.appendLine(userStyle.Render("You"))
+			m.appendLine(terminalText(text))
 			m.history = append(m.history, providers.Message{Role: providers.RoleUser, Content: text})
-			m.startRun()
-			cmds = append(cmds, waitEventCmd(m.events), waitFinishCmd(m.finished), waitApprovalCmd(m.approvalCh))
+			cmd := m.startRun()
+			m.refreshViewport(true)
+			return m, cmd
 		}
 
 	case agentEventMsg:
-		// Differential render: only push to the viewport when the rendered
-		// lines actually changed. Streaming deltas mutate the last line in
-		// place, tool events append lines; no-op events (e.g. focus-mode
-		// skips, empty deltas) skip the O(n) re-join entirely. Comparing
-		// the line count plus the last line's content is complete: every
-		// mutation in handleAgentEvent touches the tail or appends.
 		linesBefore, lastBefore := len(m.lines), lastLine(m.lines)
 		m.handleAgentEvent(msg.event)
 		if len(m.lines) != linesBefore || lastLine(m.lines) != lastBefore {
-			m.viewport.SetContent(strings.Join(m.lines, "\n"))
-			m.viewport.GotoBottom()
+			m.refreshViewport(false)
 		}
-		if m.running {
-			cmds = append(cmds, waitEventCmd(m.events))
-		}
+		return m, waitRunMessage(m.stream)
 
 	case approvalMsg:
+		if !m.running || m.stopping || msg.req.ctx.Err() != nil {
+			return m, waitApprovalCmd(m.approvalCh)
+		}
 		m.pendingAppr = msg.req
+		m.approvalChoice = ""
+		m.textLine = -1
 		m.appendLine("")
-		// Claude Code permission dialog pattern.
-		m.appendLine(dimStyle.Render(strings.Repeat("─", 60)))
-		m.appendLine(" " + toolCardTitle(msg.req.toolName))
-		m.appendLine("")
-		m.appendLine(dimStyle.Render("   " + shortenArgs(msg.req.args)))
-		m.appendLine(dimStyle.Render(strings.Repeat("╌", 60)))
-		m.appendLine("")
-		m.appendLine(warnStyle.Render(" Do you want to proceed?"))
-		m.appendLine(permStyle.Render(" ❯ 1. Yes"))
-		m.appendLine(dimStyle.Render("   2. Yes, and don't ask again for " + msg.req.toolName))
-		m.appendLine(dimStyle.Render("   3. No"))
-		m.appendLine("")
-		m.appendLine(dimStyle.Render(" Esc to cancel · Tab to amend"))
-		m.viewport.SetContent(strings.Join(m.lines, "\n"))
-		m.viewport.GotoBottom()
-		cmds = append(cmds, waitApprovalCmd(m.approvalCh))
+		m.appendLine(warnStyle.Render("Approval requested · " + terminalText(msg.req.toolName)))
+		m.appendLine(terminalText(msg.req.args))
+		m.refreshViewport(true)
+		return m, nil
 
 	case agentFinishedMsg:
-		m.running = false
+		m.stream = nil
+		wasStopping := m.stopping
+		m.finishRun()
+		if wasStopping {
+			m.appendLine(dimStyle.Render("Interrupted"))
+		}
+		if m.pendingAppr != nil {
+			m.pendingAppr = nil
+			cmds = append(cmds, waitApprovalCmd(m.approvalCh))
+		}
 		if msg.history != nil {
 			m.history = msg.history
 		}
 		if msg.err != nil && !isCancel(msg.err) {
 			m.showRunError(msg.err)
 		}
-		// Auto-save the session after each completed turn.
 		m.saveSession()
-		// Auto-compact if the threshold is set and exceeded.
-		if acCmd := m.checkAutocompact(); acCmd != nil {
-			cmds = append(cmds, acCmd)
+		if msg.err == nil && !wasStopping {
+			if acCmd := m.checkAutocompact(); acCmd != nil {
+				cmds = append(cmds, acCmd)
+			}
 		}
-		m.viewport.SetContent(strings.Join(m.lines, "\n"))
-		m.viewport.GotoBottom()
+		m.refreshViewport(false)
 
 	case summarizeFinishedMsg:
-		m.running = false
-		if msg.err != nil && !isCancel(msg.err) {
+		wasStopping := m.stopping
+		m.finishRun()
+		if m.pendingAppr != nil {
+			m.pendingAppr = nil
+			cmds = append(cmds, waitApprovalCmd(m.approvalCh))
+		}
+		if wasStopping {
+			m.appendLine(dimStyle.Render("Interrupted"))
+		} else if msg.err != nil {
 			m.appendLine(errStyle.Render("  summarize failed: " + msg.err.Error()))
 		} else if msg.summary == "" {
 			m.appendLine(warnStyle.Render("  empty summary — history unchanged"))
@@ -433,8 +438,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.compactKept = nil
 			m.saveSession()
 		}
-		m.viewport.SetContent(strings.Join(m.lines, "\n"))
-		m.viewport.GotoBottom()
+		m.refreshViewport(false)
 	}
 
 	// Update sub-models.
@@ -449,84 +453,132 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 func (m Model) View() string {
 	if !m.ready {
-		return "starting…"
+		return "Starting Takumi…"
 	}
-	var sb strings.Builder
-	sb.WriteString(titleStyle.Render("◈ takumi"))
-	mode := ""
-	if m.pol != nil {
-		mode = "  [" + string(m.pol.Mode) + "]"
+	if m.width < 18 || m.height < 8 {
+		return ansi.Truncate("Expand the terminal", max(1, m.width), "")
 	}
-	if m.vimMode {
-		mode += "  [vim]"
-	}
-	sb.WriteString(dimStyle.Render("  " + m.statusShort() + mode))
-	sb.WriteString("\n\n")
-	sb.WriteString(m.viewport.View())
-	sb.WriteString("\n\n")
-	// Goal bar (Hermes pattern): ⊙ goal · N/M turns · <title>
-	if m.goal != "" {
-		sb.WriteString(brandStyle.Render("⊙ goal") + dimStyle.Render(" · "+m.goal) + "\n")
-	}
-	if m.running {
-		if m.spinnerVerb == "" {
-			m.spinnerVerb = pickSpinnerVerb()
-			m.kaomoji = pickKaomoji()
-		}
-		sb.WriteString(brandStyle.Render("  "+m.kaomoji+" "+m.spinnerVerb+"...") + dimStyle.Render(" (Ctrl+C to interrupt)"))
-	} else {
-		m.spinnerVerb = ""
-		sb.WriteString(m.input.View())
-	}
-	return sb.String()
-}
 
-func (m *Model) statusShort() string {
-	s := m.status
-	if len(s) > 60 {
-		s = s[:60]
+	mode := string(m.pol.Mode)
+	if m.vimMode {
+		mode += " · vim"
 	}
-	return s
+	badge := permStyle.Render(mode)
+	if m.pol.Mode == policy.ModeAuto {
+		badge = warnStyle.Render(mode)
+	}
+	brand := titleStyle.Render("◆ Takumi") + " " + dimStyle.Render(Version)
+	if ansi.StringWidth(brand)+ansi.StringWidth(badge)+4 > m.width {
+		brand = titleStyle.Render("Takumi")
+	}
+	header := " " + brand + strings.Repeat(" ", max(1, m.width-2-ansi.StringWidth(brand)-ansi.StringWidth(badge))) + badge
+	project := singleLine(filepath.Base(m.agent.Workdir()))
+	details := project + "  /  " + singleLine(m.providerName) + " · " + singleLine(m.modelName)
+	if m.goal != "" {
+		details += "  /  " + singleLine(m.goal)
+	}
+
+	activity := "Ready"
+	hints := "Enter send  ·  Alt+Enter newline  ·  /help"
+	if m.running {
+		activity = "Working"
+		hints = "Draft follow-up  ·  Ctrl+C stop"
+	}
+	if m.stopping {
+		activity = "Stopping…"
+		hints = "Draft follow-up"
+	}
+	if !m.viewport.AtBottom() {
+		hints = "PgUp/PgDn scroll  ·  Ctrl+End latest"
+	}
+
+	composer := m.input.View()
+	if m.pendingAppr != nil {
+		activity = "Approve " + singleLine(m.pendingAppr.toolName)
+		instruction := " PgUp Review arguments"
+		switch m.approvalChoice {
+		case "y":
+			instruction = " Enter to allow"
+		case "a":
+			instruction = " Enter to always allow"
+		case "d":
+			instruction = " Enter to always deny"
+		}
+		remember := " A Always allow  ·  D Always deny"
+		if m.width < 36 {
+			remember = " A/D Remember"
+		}
+		composer = permStyle.Render(" Y Allow · N Deny") + "\n" +
+			dimStyle.Render(remember) + "\n" + dimStyle.Render(instruction)
+		hints = ""
+	}
+	footer := " " + brandStyle.Render(activity)
+	if hints != "" && ansi.StringWidth(footer)+ansi.StringWidth(hints)+4 <= m.width {
+		footer += dimStyle.Render("  ·  " + hints)
+	} else if m.pendingAppr == nil && !m.running && m.width >= 25 {
+		footer += dimStyle.Render("  ·  /help")
+	}
+
+	rows := []string{
+		header,
+		" " + dimStyle.Render(details),
+		m.viewport.View(),
+		dimStyle.Render(strings.Repeat("─", m.width)),
+		composer,
+		footer,
+	}
+	view := strings.Split(strings.Join(rows, "\n"), "\n")
+	for i, row := range view {
+		view[i] = ansi.Truncate(row, m.width, "…")
+	}
+	return strings.Join(view, "\n")
 }
 
 func (m *Model) appendLine(s string) {
 	m.lines = append(m.lines, s)
 }
 
-// startRun launches the agent loop in a goroutine.
-func (m *Model) startRun() {
+// startRun sends events and completion through the same queue so that the
+// final response and usage are rendered before the next turn can start.
+func (m *Model) startRun() tea.Cmd {
 	ctx, cancel := context.WithCancel(context.Background())
 	m.cancel = cancel
 	m.running = true
 	m.runErrShown = false
-	m.appendLine(assistantStyle.Render("takumi: "))
-	events := m.events
-	finished := m.finished
+	m.textLine = -1
+	m.stream = make(chan tea.Msg, 128)
+	stream := m.stream
 	history := append([]providers.Message{}, m.history...)
 	agent := m.agent
 	go func() {
+		defer close(stream)
+		defer cancel()
 		newHistory, err := agent.Run(ctx, history, func(e core.Event) {
 			select {
-			case events <- e:
+			case stream <- agentEventMsg{event: e}:
 			case <-ctx.Done():
 			}
 		})
-		select {
-		case finished <- agentFinishedMsg{err: err, history: newHistory}:
-		case <-ctx.Done():
-		}
+		stream <- agentFinishedMsg{err: err, history: newHistory}
 	}()
+	return waitRunMessage(stream)
 }
 
-// cancelRun stops the in-flight agent turn.
-func (m *Model) cancelRun(reason string) {
+func (m *Model) cancelRun() {
+	m.stopping = true
 	if m.cancel != nil {
 		m.cancel()
 	}
+}
+
+func (m *Model) finishRun() {
+	if m.cancel != nil {
+		m.cancel()
+	}
+	m.cancel = nil
 	m.running = false
-	m.appendLine(dimStyle.Render("[" + reason + "]"))
-	m.viewport.SetContent(strings.Join(m.lines, "\n"))
-	m.viewport.GotoBottom()
+	m.stopping = false
+	m.textLine = -1
 }
 
 // showRunError renders an agent-run failure exactly once per run. The same
@@ -538,70 +590,56 @@ func (m *Model) showRunError(err error) {
 		return
 	}
 	m.runErrShown = true
-	m.appendLine(errStyle.Render("error: " + err.Error()))
+	m.appendLine(errStyle.Render("Error · " + terminalText(err.Error())))
 }
 
 // handleAgentEvent renders one agent event and syncs history bookkeeping.
 func (m *Model) handleAgentEvent(e core.Event) {
 	switch e.Type {
 	case core.EventTextDelta:
-		// Append to the last line (the "takumi:" line or continuation).
-		if len(m.lines) == 0 {
-			m.lines = append(m.lines, "")
+		if e.Text == "" {
+			return
 		}
-		m.lines[len(m.lines)-1] += e.Text
+		if m.textLine < 0 || m.textLine != len(m.lines)-1 {
+			m.appendLine("")
+			m.appendLine(assistantStyle.Render("Takumi"))
+			m.appendLine("")
+			m.textLine = len(m.lines) - 1
+		}
+		m.lines[m.textLine] += terminalText(e.Text)
 	case core.EventToolStart:
 		m.toolCalls++
-		if m.toolUse == nil {
-			m.toolUse = map[string]int{}
-		}
 		m.toolUse[e.ToolName]++
-		if m.focusMode {
-			break // focus view: hide tool-call details
+		if !m.focusMode {
+			m.appendLine(toolStyle.Render("  → "+terminalText(e.ToolName)) + dimStyle.Render("  "+shortenArgs(e.ToolArgs)))
 		}
-		// Claude Code pattern: ⏺ ToolName(args)
-		m.appendLine(toolStyle.Render("⏺ "+e.ToolName) + dimStyle.Render("("+shortenArgs(e.ToolArgs)+")"))
-		m.appendLine(dimStyle.Render("⎿  Waiting..."))
-		m.toolWaiting = true
 	case core.EventToolResult:
-		// Replace the "Waiting..." line with the result (Claude Code: ⎿  <result>).
-		if m.toolWaiting && len(m.lines) > 0 && !m.focusMode {
-			m.lines = m.lines[:len(m.lines)-1]
-			m.toolWaiting = false
-		}
-		m.toolWaiting = false
 		if m.focusMode {
-			break
+			return
 		}
+		name := terminalText(e.ToolName)
 		if e.ToolErr != nil {
-			m.appendLine(errStyle.Render("⎿  ✘ " + e.ToolErr.Error()))
+			m.appendLine(errStyle.Render("  × " + name + "  " + terminalText(e.ToolErr.Error())))
 		} else {
 			out := strings.TrimSpace(e.Output)
 			if out == "" {
 				out = "(no output)"
 			}
-			m.appendLine(dimStyle.Render("⎿  " + firstLine(out, 120)))
+			m.appendLine(okStyle.Render("  ✓ "+name) + dimStyle.Render("  "+firstLine(out, 120)))
 		}
 	case core.EventTurnEnd:
 		m.turns++
-		if !m.focusMode {
-			m.appendLine(dimStyle.Render(fmt.Sprintf("— turn %d —", e.Turn)))
-		}
 	case core.EventDeclined:
-		m.appendLine(warnStyle.Render(fmt.Sprintf("⊘ %s declined: %s", e.ToolName, e.Decline.Reason)))
+		m.appendLine(warnStyle.Render(fmt.Sprintf("  × %s declined · %s", terminalText(e.ToolName), terminalText(e.Decline.Reason))))
 	case core.EventDone:
-		// History syncs via agentFinishedMsg; stop re-arming the event waiter.
 		if e.Usage != nil {
 			m.totalIn += e.Usage.InputTokens
 			m.totalOut += e.Usage.OutputTokens
-			m.appendLine(dimStyle.Render(fmt.Sprintf("[tokens: %d in / %d out]", e.Usage.InputTokens, e.Usage.OutputTokens)))
 		}
-		m.running = false
 	case core.EventError:
 		if e.Err != nil && !isCancel(e.Err) {
 			m.showRunError(e.Err)
 		}
-		m.running = false
 	}
 }
 
@@ -807,9 +845,23 @@ func (m *Model) handleCommand(cmd string) (bool, tea.Cmd) {
 		m.appendLine(okStyle.Render("  renamed to: " + m.sess.Name))
 
 	case "/help":
-		for _, c := range slashCommands {
-			m.appendLine(toolStyle.Render(c.name) + dimStyle.Render("  "+c.desc))
+		if len(args) == 1 && args[0] == "all" {
+			for _, c := range slashCommands {
+				if !claudeOnly[c.name] && !needsPersistence[c.name] {
+					m.appendLine(toolStyle.Render(c.name) + dimStyle.Render("  "+c.desc))
+				}
+			}
+			break
 		}
+		m.appendLine("")
+		m.appendLine(brandStyle.Render("Takumi commands"))
+		m.appendLine("  /status       Project, provider and mode")
+		m.appendLine("  /plan         Toggle read-only planning")
+		m.appendLine("  /model        Show or switch model")
+		m.appendLine("  /resume       Browse saved conversations")
+		m.appendLine("  /clear        Start a fresh conversation")
+		m.appendLine("  /quit         Close Takumi")
+		m.appendLine(dimStyle.Render("  /help all for every command · /keybindings for shortcuts"))
 
 	case "/status":
 		cfg, cfgErr := config.Load()
@@ -820,7 +872,7 @@ func (m *Model) handleCommand(cmd string) (bool, tea.Cmd) {
 			}
 			mcpCount = len(cfg.MCPServers)
 		}
-		m.appendLine(titleStyle.Render("◈ takumi ") + dimStyle.Render(version))
+		m.appendLine(titleStyle.Render("◈ takumi ") + dimStyle.Render(Version))
 		m.appendLine(dimStyle.Render(fmt.Sprintf("  provider: %s", m.providerName)))
 		m.appendLine(dimStyle.Render(fmt.Sprintf("  model:    %s", m.modelName)))
 		m.appendLine(dimStyle.Render(fmt.Sprintf("  mode:     %s", m.pol.Mode)))
@@ -833,7 +885,7 @@ func (m *Model) handleCommand(cmd string) (bool, tea.Cmd) {
 		}
 
 	case "/version":
-		m.appendLine(dimStyle.Render("  takumi " + version))
+		m.appendLine(dimStyle.Render("  takumi " + Version))
 
 	case "/usage":
 		m.appendLine(dimStyle.Render(fmt.Sprintf("  tokens: %d in / %d out", m.totalIn, m.totalOut)))
@@ -1111,12 +1163,12 @@ func (m *Model) handleCommand(cmd string) (bool, tea.Cmd) {
 		m.logoutProvider(args)
 
 	case "/keybindings":
-		m.appendLine(toolStyle.Render("  keyboard shortcuts (wired in this TUI):"))
-		m.appendLine(dimStyle.Render("  ctrl+c     interrupt the agent · quit when idle"))
-		m.appendLine(dimStyle.Render("  enter      send message · answer the approval prompt"))
-		m.appendLine(dimStyle.Render("  up/down    scroll the transcript"))
-		m.appendLine(dimStyle.Render("  pgup/pgdn  scroll the transcript faster"))
-		m.appendLine(dimStyle.Render("  (input is a multiline textarea; approval answers: y/n/a/d or 1/2/3)"))
+		m.appendLine(toolStyle.Render("Keyboard shortcuts"))
+		m.appendLine(dimStyle.Render("  Enter send · Alt+Enter newline"))
+		m.appendLine(dimStyle.Render("  PgUp/PgDn scroll · Ctrl+End jump to latest"))
+		m.appendLine(dimStyle.Render("  Ctrl+C interrupt or quit when idle"))
+		m.appendLine(dimStyle.Render("  Approval: Y allow · A always allow · D always deny · Enter confirm"))
+		m.appendLine(dimStyle.Render("  Approval: N or Esc deny immediately"))
 
 	case "/autocompact":
 		if len(args) == 0 {
@@ -1256,6 +1308,22 @@ func (m *Model) adoptSession(s *session.Session) {
 	m.appendLine(okStyle.Render("  resumed session " + title))
 	m.appendLine(dimStyle.Render(fmt.Sprintf("  %d messages · %d in / %d out tokens · %d turns",
 		len(s.Messages), s.TotalIn, s.TotalOut, s.Turns)))
+	for _, message := range m.history {
+		if message.Content == "" {
+			continue
+		}
+		switch message.Role {
+		case providers.RoleUser:
+			m.appendLine("")
+			m.appendLine(userStyle.Render("You"))
+		case providers.RoleAssistant:
+			m.appendLine("")
+			m.appendLine(assistantStyle.Render("Takumi"))
+		default:
+			continue
+		}
+		m.appendLine(terminalText(message.Content))
+	}
 }
 
 // listSessions prints saved sessions, most recent first.
@@ -1290,10 +1358,32 @@ func (m *Model) listSessions() {
 	m.appendLine(dimStyle.Render("  usage: /resume <id>"))
 }
 
-// syncViewport refreshes the viewport after appending lines.
+// syncViewport shows the latest result of a local command.
 func (m *Model) syncViewport() {
-	m.viewport.SetContent(strings.Join(m.lines, "\n"))
-	m.viewport.GotoBottom()
+	m.refreshViewport(true)
+}
+
+func (m *Model) refreshViewport(forceBottom bool) {
+	follow := forceBottom || m.viewport.AtBottom()
+	width := max(1, m.width)
+	composerHeight := 3
+	if m.pendingAppr == nil && m.height < 10 {
+		composerHeight = 1
+	}
+	m.input.SetHeight(composerHeight)
+	m.input.SetWidth(width)
+	m.viewport.Width = width
+	m.viewport.Height = max(1, m.height-4-composerHeight)
+	transcript := strings.Join(m.lines, "\n")
+	if transcript == "" && m.ready {
+		transcript = dimStyle.Render("  Try “Explain how this project is organized.”")
+	}
+	m.viewport.SetContent(ansi.Wrap(transcript, width, ""))
+	if follow {
+		m.viewport.GotoBottom()
+	} else {
+		m.viewport.SetYOffset(m.viewport.YOffset)
+	}
 }
 
 // contextBar renders a 0-100% usage bar.
@@ -1325,7 +1415,6 @@ func (m *Model) switchModel(model string) {
 	}
 	m.agent.SetProvider(p)
 	m.modelName = model
-	m.status = fmt.Sprintf("takumi · %s · %s", m.providerName, m.modelName)
 	m.appendLine(okStyle.Render("  model: " + model))
 }
 
@@ -1534,22 +1623,11 @@ func agentsMdScaffold() string {
 `
 }
 
-// waitEventCmd blocks until the next agent event arrives.
-func waitEventCmd(ch chan core.Event) tea.Cmd {
-	return func() tea.Msg {
-		e, ok := <-ch
-		if !ok {
-			return agentFinishedMsg{}
-		}
-		return agentEventMsg{event: e}
+func waitRunMessage(ch <-chan tea.Msg) tea.Cmd {
+	if ch == nil {
+		return nil
 	}
-}
-
-// waitFinishCmd blocks until the agent goroutine reports completion.
-func waitFinishCmd(ch chan agentFinishedMsg) tea.Cmd {
-	return func() tea.Msg {
-		return <-ch
-	}
+	return func() tea.Msg { return <-ch }
 }
 
 // waitApprovalCmd blocks until the agent requests approval for a tool call.
@@ -1595,82 +1673,39 @@ func (m *Model) answerApproval(text string) {
 	// Keep listening for further approval requests while the agent runs.
 }
 
+func terminalText(s string) string {
+	return strings.Map(func(r rune) rune {
+		switch {
+		case r == '\t':
+			return ' '
+		case r == '\n':
+			return r
+		case r < ' ' || (r >= 0x7f && r <= 0x9f):
+			return -1
+		default:
+			return r
+		}
+	}, ansi.Strip(s))
+}
+
+func singleLine(s string) string {
+	return strings.ReplaceAll(terminalText(s), "\n", " ")
+}
+
 func shortenArgs(s string) string {
-	s = strings.ReplaceAll(s, "\n", " ")
-	if len(s) > 100 {
-		return s[:100] + "…"
-	}
-	return s
+	return ansi.Truncate(singleLine(s), 100, "…")
 }
 
 func firstLine(s string, n int) string {
-	if i := strings.Index(s, "\n"); i >= 0 {
-		s = s[:i] + " …"
+	line, _, found := strings.Cut(terminalText(s), "\n")
+	if found {
+		line += " …"
 	}
-	if len(s) > n {
-		return s[:n] + "…"
-	}
-	return s
+	return ansi.Truncate(line, n, "…")
 }
 
 func isCancel(err error) bool {
-	return err != nil && (err == context.Canceled || strings.Contains(err.Error(), "canceled"))
-}
-
-// toolCardTitle gives file tools Claude Code style card titles.
-func toolCardTitle(name string) string {
-	switch name {
-	case "read":
-		return "Read file"
-	case "write":
-		return "Write file"
-	case "edit":
-		return "Edit file"
-	case "bash":
-		return "Bash"
-	case "grep":
-		return "Search"
-	case "glob":
-		return "Glob"
-	case "tool_search":
-		return "Tool search"
-	default:
-		return name
-	}
-}
-
-// renderWelcome draws the session-start box (Claude Code pattern).
-func renderWelcome(provider, model string) string {
-	var sb strings.Builder
-	// Gradient ASCII logo (Hermes pattern): TAKUMI in block letters,
-	// per-line gradient gold → amber → bronze → muted.
-	logo := []string{
-		"████████╗ █████╗ ██╗  ██╗██╗   ██╗███╗   ███╗██╗",
-		"╚══██╔══╝██╔══██╗██║ ██╔╝██║   ██║████╗ ████║██║",
-		"   ██║   ███████║█████╔╝ ██║   ██║██╔████╔██║██║",
-		"   ██║   ██╔══██║██╔═██╗ ██║   ██║██║╚██╔╝██║██║",
-		"   ██║   ██║  ██║██║  ██╗╚██████╔╝██║ ╚═╝ ██║██║",
-		"   ╚═╝   ╚═╝  ╚═╝╚═╝  ╚═╝ ╚═════╝ ╚═╝     ╚═╝╚═╝",
-	}
-	gradients := []lipgloss.Style{goldStyle, brandStyle, bronzeStyle, bronzeStyle, dimStyle, dimStyle}
-	for i, line := range logo {
-		st := gradients[i%len(gradients)]
-		sb.WriteString("  " + st.Render(line) + "\n")
-	}
-	sb.WriteString("\n")
-	sb.WriteString(dimStyle.Render("  "+provider+" · "+model) + "\n")
-	sb.WriteString(dimStyle.Render("  Type your message or /help for commands.") + "\n")
-	return sb.String()
-}
-
-// pickSpinnerVerb returns a random whimsical gerund.
-func pickSpinnerVerb() string {
-	return spinnerVerbs[rand.Intn(len(spinnerVerbs))]
-}
-
-// pickKaomoji returns a random kaomoji face (Hermes pattern).
-func pickKaomoji() string {
-	return kaomojiFaces[rand.Intn(len(kaomojiFaces))]
+	return errors.Is(err, context.Canceled)
 }
 
 // loadSkills returns user + project skills (same sources main.go injects
@@ -1981,11 +2016,12 @@ func (m *Model) runSkillCommand(name string, args []string) (bool, tea.Cmd) {
 		content += "\n\nTask: " + strings.Join(rest, " ")
 	}
 	m.appendLine("")
-	m.appendLine(userStyle.Render("you: ") + "/skill " + sk.Name)
+	m.appendLine(userStyle.Render("You"))
+	m.appendLine("/skill " + terminalText(sk.Name))
 	m.history = append(m.history, providers.Message{Role: providers.RoleUser, Content: content})
-	m.startRun()
+	cmd := m.startRun()
 	m.syncViewport()
-	return false, tea.Batch(waitEventCmd(m.events), waitFinishCmd(m.finished), waitApprovalCmd(m.approvalCh))
+	return false, cmd
 }
 
 // findSkill loads skills and returns the one matching name, or nil.

@@ -55,7 +55,7 @@ func run() error {
 		usage()
 		return nil
 	case "version":
-		fmt.Println("takumi v0.2.0")
+		fmt.Println("takumi " + tui.Version)
 		return nil
 	default:
 		usage()
