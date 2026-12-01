@@ -51,6 +51,9 @@ func run() error {
 	switch os.Args[1] {
 	case "run":
 		return cmdRun(os.Args[2:])
+	case "help":
+		usage()
+		return nil
 	case "version":
 		fmt.Println("takumi v0.2.0")
 		return nil
@@ -99,6 +102,17 @@ func setupAgent(ctx context.Context, providerName, model, workdir string, maxTur
 		if err != nil {
 			return nil, nil, "", "", err
 		}
+	}
+	wd, err = filepath.Abs(wd)
+	if err != nil {
+		return nil, nil, "", "", err
+	}
+	info, err := os.Stat(wd)
+	if err != nil {
+		return nil, nil, "", "", fmt.Errorf("workdir: %w", err)
+	}
+	if !info.IsDir() {
+		return nil, nil, "", "", fmt.Errorf("workdir %q is not a directory", wd)
 	}
 	turns := maxTurns
 	if turns <= 0 {
@@ -149,6 +163,9 @@ func cmdTUI(args []string) error {
 		}
 		return errUsageShown
 	}
+	if fs.NArg() > 0 {
+		return fmt.Errorf("unexpected argument %q (use takumi run for headless tasks)", fs.Arg(0))
+	}
 	agent, mgr, pname, mname, err := setupAgent(context.Background(), *providerName, *model, *workdir, *maxTurns)
 	if err != nil {
 		return err
@@ -175,13 +192,13 @@ func cmdRun(args []string) error {
 	workdir := fs.String("workdir", "", "project directory")
 	maxTurns := fs.Int("max-turns", 0, "max turns")
 	maxTokens := fs.Int("max-tokens", 0, "max tokens per request")
-	if err := fs.Parse(args); err != nil {
+	if err := fs.Parse(orderRunArgs(fs, args)); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return err // main exits 0 without printing
 		}
 		return errUsageShown
 	}
-	task := strings.Join(fs.Args(), " ")
+	task := strings.TrimSpace(strings.Join(fs.Args(), " "))
 	if task == "" {
 		return fmt.Errorf("no task given")
 	}
@@ -202,6 +219,34 @@ func cmdRun(args []string) error {
 	_, err = agent.Run(ctx, []providers.Message{{Role: providers.RoleUser, Content: task}}, printEvent)
 	fmt.Println()
 	return err
+}
+
+// orderRunArgs allows options on either side of the task. The explicit
+// separator still makes every subsequent argument literal task text.
+func orderRunArgs(fs *flag.FlagSet, args []string) []string {
+	options := make([]string, 0, len(args))
+	var task []string
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" {
+			task = append(task, args[i+1:]...)
+			break
+		}
+		if arg == "-" || !strings.HasPrefix(arg, "-") {
+			task = append(task, arg)
+			continue
+		}
+		options = append(options, arg)
+		name, _, inlineValue := strings.Cut(strings.TrimPrefix(strings.TrimPrefix(arg, "-"), "-"), "=")
+		if !inlineValue && fs.Lookup(name) != nil && i+1 < len(args) {
+			i++
+			options = append(options, args[i])
+		}
+	}
+	if len(task) == 0 {
+		return options
+	}
+	return append(append(options, "--"), task...)
 }
 
 func printEvent(e core.Event) {
