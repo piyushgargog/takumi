@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -46,5 +47,26 @@ func TestSaveLoadRoundTrip(t *testing.T) {
 	}
 	if loaded.MaxTurns != 25 {
 		t.Errorf("MaxTurns = %d", loaded.MaxTurns)
+	}
+}
+
+func TestFirstLoadResolvesProviderKey(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("ANTHROPIC_API_KEY", "test-first-run")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Provider("anthropic").APIKey != "test-first-run" {
+		t.Fatal("first load must resolve the environment reference")
+	}
+	data, err := os.ReadFile(filepath.Join(home, ".takumi", "config.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), "${ANTHROPIC_API_KEY}") || strings.Contains(string(data), "test-first-run") {
+		t.Fatal("generated config must store the reference, never the resolved key")
 	}
 }

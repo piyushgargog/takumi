@@ -27,12 +27,12 @@ type RoleModels struct {
 
 // Config is the full takumi configuration.
 type Config struct {
-	DefaultProvider string                      `yaml:"default_provider"`
-	Providers       []ProviderConfig            `yaml:"providers"`
-	Roles           RoleModels                  `yaml:"roles"`
-	Mode            string                      `yaml:"mode"` // auto | approve | plan
-	MaxTurns        int                         `yaml:"max_turns"`
-	MCPServers      map[string]MCPServerConfig  `yaml:"mcp_servers"`
+	DefaultProvider string                     `yaml:"default_provider"`
+	Providers       []ProviderConfig           `yaml:"providers"`
+	Roles           RoleModels                 `yaml:"roles"`
+	Mode            string                     `yaml:"mode"` // auto | approve | plan
+	MaxTurns        int                        `yaml:"max_turns"`
+	MCPServers      map[string]MCPServerConfig `yaml:"mcp_servers"`
 	Hooks           map[string][]HookConfig    `yaml:"hooks"`
 }
 
@@ -70,6 +70,7 @@ func defaultConfig() *Config {
 			{Name: "anthropic", APIKey: "${ANTHROPIC_API_KEY}"},
 			{Name: "openai", APIKey: "${OPENAI_API_KEY}"},
 			{Name: "openrouter", APIKey: "${OPENROUTER_API_KEY}"},
+			{Name: "deepseek", APIKey: "${DEEPSEEK_API_KEY}"},
 			{Name: "ollama", BaseURL: "http://localhost:11434/v1"},
 		},
 		Mode:     "auto",
@@ -90,6 +91,7 @@ func Load() (*Config, error) {
 		if err := Save(cfg); err != nil {
 			return nil, err
 		}
+		cfg.expandEnv()
 		return cfg, nil
 	}
 	if err != nil {
