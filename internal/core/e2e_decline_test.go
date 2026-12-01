@@ -77,8 +77,8 @@ func TestE2EDeclineTyped(t *testing.T) {
 			if strings.Contains(strings.ToLower(m.Content), "denied") {
 				t.Errorf("denial leaked into history: %q", m.Content)
 			}
-			if m.Role == providers.RoleTool {
-				t.Errorf("tool result appended despite decline")
+			if m.Role == providers.RoleTool || len(m.ToolCalls) != 0 {
+				t.Errorf("declined call or result retained in history: %+v", m)
 			}
 		}
 	})

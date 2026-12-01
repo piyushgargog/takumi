@@ -329,36 +329,36 @@ func (a *Agent) Run(ctx context.Context, messages []providers.Message, onEvent f
 			continue
 		}
 
-		// Record the assistant turn.
-		messages = append(messages, providers.Message{
-			Role:      providers.RoleAssistant,
-			Content:   text,
-			ToolCalls: calls,
-		})
-
 		if len(calls) == 0 {
+			messages = append(messages, providers.Message{Role: providers.RoleAssistant, Content: text})
 			emit(Event{Type: EventDone, Final: text, Usage: lastUsage})
 			return messages, nil
 		}
 		if !emit(Event{Type: EventTurnEnd, Turn: turn}) {
 			return messages, ctx.Err()
 		}
-		// Steering (Pi pattern): inject user messages queued mid-run at the turn boundary.
+
+		// Only retain tool calls that have a result. Providers require each
+		// recorded call to be followed by its result, including on later runs.
+		toolMsgs, declined := a.execToolsParallel(ctx, calls, emit)
+		if text != "" || len(toolMsgs) > 0 {
+			messages = append(messages, providers.Message{
+				Role:      providers.RoleAssistant,
+				Content:   text,
+				ToolCalls: calls[:len(toolMsgs)],
+			})
+			messages = append(messages, toolMsgs...)
+		}
+		if ctx.Err() != nil {
+			return messages, ctx.Err()
+		}
+		if declined {
+			emit(Event{Type: EventDone, Final: text, Usage: lastUsage})
+			return messages, nil
+		}
 		if steered := a.drainSteer(); len(steered) > 0 {
 			emit(Event{Type: EventTextDelta, Text: "\n[steered message injected]\n"})
 			messages = append(messages, steered...)
-		}
-
-		// Execute tool calls with Codex's RwLock parallel gate: concurrency-safe
-		// tools (read/grep/glob) run in parallel, mutating tools serialize.
-		// Results append in call order; a decline aborts the rest.
-		toolMsgs, declined := a.execToolsParallel(ctx, calls, emit)
-		messages = append(messages, toolMsgs...)
-		if declined {
-			// End the turn cleanly: the model sees the conversation so far,
-			// not a "denied" string it can argue with.
-			emit(Event{Type: EventDone, Final: text, Usage: lastUsage})
-			return messages, nil
 		}
 
 		// Format-error guard (mini-swe-agent pattern): a batch where every
